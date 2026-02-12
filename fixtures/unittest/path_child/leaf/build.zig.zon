@@ -1,0 +1,11 @@
+.{
+    .name = "leaf",
+    .version = "0.11.0",
+
+    .dependencies = .{
+        .diffz = .{
+            .url = "https://github.com/ziglibs/diffz/archive/90353d401c59e2ca5ed0abe5444c29ad3d7489aa.tar.gz",
+            .hash = "122089a8247a693cad53beb161bde6c30f71376cd4298798d45b32740c3581405864",
+        },
+    },
+}

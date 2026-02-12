@@ -147,3 +147,22 @@ test parse {
     try testing.expectEqualStrings(zig_tracy.url, "https://github.com/vancluever/zig-tracy?ref=fix-callstack");
     try testing.expectEqualStrings(zig_tracy.parameters.?.rev, "6e123ee26032e49a1a0039524ddf7970692931d9");
 }
+
+test "parse path dependencies" {
+    const heap = std.heap;
+    const io = testing.io;
+
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var deps = StringHashMap(Dependency).init(alloc);
+    const path_zon = try Io.Dir.cwd().openFile(io, "fixtures/unittest/path.zon", .{});
+    defer path_zon.close(io);
+    try parse(alloc, io, &deps, path_zon);
+
+    // Should have 2 URL deps: known_folders (from path.zon) and diffz (from path_child and leaf, deduplicated)
+    try testing.expectEqual(deps.count(), 2);
+    try testing.expectEqualStrings(deps.get("122048992ca58a78318b6eba4f65c692564be5af3b30fbef50cd4abeda981b2e7fa5").?.url, "https://codeload.github.com/ziglibs/known-folders/tar.gz/fa75e1bc672952efa0cf06160bbd942b47f6d59b");
+    try testing.expectEqualStrings(deps.get("122089a8247a693cad53beb161bde6c30f71376cd4298798d45b32740c3581405864").?.url, "https://codeload.github.com/ziglibs/diffz/tar.gz/90353d401c59e2ca5ed0abe5444c29ad3d7489aa");
+}

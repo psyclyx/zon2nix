@@ -1,6 +1,5 @@
 const builtin = @import("builtin");
 const std = @import("std");
-const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const File = std.Io.File;
@@ -8,6 +7,7 @@ const Io = std.Io;
 const Index = std.zig.Ast.Node.Index;
 const StringHashMap = std.StringHashMap;
 const mem = std.mem;
+const fs = std.fs;
 const string_literal = std.zig.string_literal;
 const testing = std.testing;
 
@@ -23,91 +23,173 @@ const zig_legacy_version = (std.SemanticVersion{
     .patch = 0,
 }) == .lt;
 
-pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: File) !void {
-    const content = try alloc.allocSentinel(u8, try file.length(io), 0);
+pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: File, base_dir_path: ?[]const u8, visited: *StringHashMap(void)) !void {
+    const content = try readFileContent(alloc, io, file);
     defer alloc.free(content);
-
-    var buffer: [4096]u8 = undefined;
-
-    var reader = file.reader(io, &buffer);
-    try reader.interface.readSliceAll(content);
 
     var ast = try Ast.parse(alloc, content, .zon);
     defer ast.deinit(alloc);
 
+    const deps_fields = try findDependenciesFields(alloc, ast) orelse return;
+
+    var path_deps = std.array_list.Managed([]const u8).init(alloc);
+    defer {
+        for (path_deps.items) |p| alloc.free(p);
+        path_deps.deinit();
+    }
+
+    for (deps_fields) |dep_idx| {
+        processDependencyEntry(alloc, io, deps, ast, dep_idx, &path_deps) catch |err| switch (err) {
+            error.ParseError => continue,
+            else => return err,
+        };
+    }
+
+    // Follow path dependencies recursively
+    const base = base_dir_path orelse {
+        for (path_deps.items) |pv|
+            std.log.warn("path dependency \"{s}\" has no base directory, skipping", .{pv});
+        return;
+    };
+
+    for (path_deps.items) |path_value| {
+        const resolved = try fs.path.resolve(alloc, &.{ base, path_value });
+        defer alloc.free(resolved);
+
+        if (visited.contains(resolved)) continue;
+
+        const visited_key = try alloc.dupe(u8, resolved);
+        visited.put(visited_key, {}) catch |err| {
+            alloc.free(visited_key);
+            return err;
+        };
+
+        const zon_path = try fs.path.join(alloc, &.{ resolved, "build.zig.zon" });
+        defer alloc.free(zon_path);
+
+        const child_file = Io.Dir.cwd().openFile(io, zon_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer child_file.close(io);
+
+        try parse(alloc, io, deps, child_file, resolved, visited);
+    }
+}
+
+fn readFileContent(alloc: Allocator, io: Io, file: File) ![:0]u8 {
+    const content = try alloc.allocSentinel(u8, try file.length(io), 0);
+    errdefer alloc.free(content);
+
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    try reader.interface.readSliceAll(content);
+
+    return content;
+}
+
+/// Locates the `dependencies` struct field in the root of a build.zig.zon AST.
+/// Returns the field indices of the dependencies struct, or null if none exists.
+fn findDependenciesFields(alloc: Allocator, ast: Ast) !?[]const Index {
     var root_buf: [2]Index = undefined;
     const root_init = ast.fullStructInit(&root_buf, @field(ast.nodes.items(.data)[0], if (zig_legacy_version) "lhs" else "node")) orelse {
         return error.ParseError;
     };
 
     for (root_init.ast.fields) |field_idx| {
-        const field_name = try parseFieldName(alloc, ast, field_idx);
-        defer alloc.free(field_name);
+        const name_token = ast.firstToken(field_idx) - 2;
+        const raw_name = ast.tokenSlice(name_token);
+        const is_deps = if (raw_name[0] == '@') blk: {
+            const parsed = string_literal.parseAlloc(alloc, raw_name[1..]) catch break :blk false;
+            defer alloc.free(parsed);
+            break :blk mem.eql(u8, parsed, "dependencies");
+        } else mem.eql(u8, raw_name, "dependencies");
 
-        if (!mem.eql(u8, field_name, "dependencies")) {
-            continue;
-        }
-
-        var deps_buf: [2]Index = undefined;
-        const deps_init = ast.fullStructInit(&deps_buf, field_idx) orelse {
-            return error.ParseError;
-        };
-
-        for (deps_init.ast.fields) |dep_idx| {
-            var hash: ?[]const u8 = null;
-            var url: ?[]const u8 = null;
-
-            defer {
-                if (url) |u| {
-                    alloc.free(u);
-                }
-            }
-
-            var dep_buf: [2]Index = undefined;
-            const dep_init = ast.fullStructInit(&dep_buf, dep_idx) orelse {
-                std.log.warn("failed to get dependencies", .{});
-                continue;
+        if (is_deps) {
+            var deps_buf: [2]Index = undefined;
+            const deps_init = ast.fullStructInit(&deps_buf, field_idx) orelse {
+                return error.ParseError;
             };
-
-            for (dep_init.ast.fields) |dep_field_idx| {
-                const name = try parseFieldName(alloc, ast, dep_field_idx);
-                defer alloc.free(name);
-
-                if (mem.eql(u8, name, "url")) {
-                    url = try parseString(alloc, ast, dep_field_idx);
-                } else if (mem.eql(u8, name, "hash")) {
-                    hash = try parseString(alloc, ast, dep_field_idx);
-                }
-            }
-
-            if (url != null and hash != null) {
-                if (deps.get(hash.?)) |containedDep| {
-                    // If this dependency is already known, we don't need to add it again and free new memory right away.
-                    defer alloc.free(hash.?);
-
-                    if (comptime @import("builtin").mode == .Debug) {
-                        // For safety, we check if the previously known dependency has the same url too.
-                        // TODO find a way to get around the creation of a whole new Dependency. This is expensive, i.e. multiple GET requests
-                        // for redirect resolution etc
-                        const hypotheticalDependency = try Dependency.fromUrl(alloc, io, url.?);
-                        defer hypotheticalDependency.deinit(alloc);
-                        if (!std.mem.eql(u8, hypotheticalDependency.url, containedDep.url)) {
-                            std.log.err("url mismatch for hash {s}, new url: '{s}', contained url: '{s}'", .{
-                                hash.?,
-                                hypotheticalDependency.url,
-                                containedDep.url,
-                            });
-                            return error.parseError;
-                        }
-                    }
-                } else {
-                    const dep = try Dependency.fromUrl(alloc, io, url.?);
-                    try deps.put(hash.?, dep);
-                }
-            } else {
-                return error.parseError;
-            }
+            return deps_init.ast.fields;
         }
+    }
+
+    return null;
+}
+
+fn processDependencyEntry(
+    alloc: Allocator,
+    io: Io,
+    deps: *StringHashMap(Dependency),
+    ast: Ast,
+    dep_idx: Index,
+    path_deps: *std.array_list.Managed([]const u8),
+) !void {
+    var dep_buf: [2]Index = undefined;
+    const dep_init = ast.fullStructInit(&dep_buf, dep_idx) orelse return error.ParseError;
+
+    var hash: ?[]const u8 = null;
+    var url: ?[]const u8 = null;
+    var path_value: ?[]const u8 = null;
+    defer {
+        if (hash) |h| alloc.free(h);
+        if (url) |u| alloc.free(u);
+        if (path_value) |p| alloc.free(p);
+    }
+
+    for (dep_init.ast.fields) |field_idx| {
+        const name = try parseFieldName(alloc, ast, field_idx);
+        defer alloc.free(name);
+
+        if (mem.eql(u8, name, "url")) {
+            url = try parseString(alloc, ast, field_idx);
+        } else if (mem.eql(u8, name, "hash")) {
+            hash = try parseString(alloc, ast, field_idx);
+        } else if (mem.eql(u8, name, "path")) {
+            path_value = try parseString(alloc, ast, field_idx);
+        }
+    }
+
+    if (url != null and hash != null) {
+        try addUrlDep(alloc, io, deps, &hash, url.?);
+    } else if (path_value != null) {
+        try path_deps.append(path_value.?);
+        path_value = null; // ownership transferred to path_deps
+    } else {
+        return error.ParseError;
+    }
+}
+
+fn addUrlDep(
+    alloc: Allocator,
+    io: Io,
+    deps: *StringHashMap(Dependency),
+    hash: *?[]const u8,
+    url: []const u8,
+) !void {
+    if (deps.get(hash.*.?)) |existing| {
+        try assertUrlConsistent(alloc, io, url, existing, hash.*.?);
+        return;
+    }
+
+    const dep = try Dependency.fromUrl(alloc, io, url);
+    deps.put(hash.*.?, dep) catch |err| {
+        dep.deinit(alloc);
+        return err;
+    };
+    hash.* = null; // ownership transferred to map
+}
+
+/// In debug builds, verify that a duplicate hash maps to the same URL.
+fn assertUrlConsistent(alloc: Allocator, io: Io, url: []const u8, existing: Dependency, hash: []const u8) !void {
+    if (comptime @import("builtin").mode != .Debug) return;
+
+    const resolved = try Dependency.fromUrl(alloc, io, url);
+    defer resolved.deinit(alloc);
+
+    if (!mem.eql(u8, resolved.url, existing.url)) {
+        std.log.err("url mismatch for hash {s}: new '{s}', existing '{s}'", .{ hash, resolved.url, existing.url });
+        return error.ParseError;
     }
 }
 

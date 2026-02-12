@@ -3,7 +3,7 @@
   stdenv,
   zig,
   nix,
-  debug ? false
+  debug ? false,
 }:
 stdenv.mkDerivation {
   pname = "zon2nix";
@@ -11,15 +11,15 @@ stdenv.mkDerivation {
 
   src = ../.;
 
-  nativeBuildInputs = [
-    zig.hook
-  ];
+  nativeBuildInputs = [ zig ];
 
   zigBuildFlags = [
     "-Dnix=${lib.getExe nix}"
-  ] ++ (if debug then ["-Doptimize=Debug"] else []);
+  ]
+  ++ (if debug then [ "-Doptimize=Debug" ] else [ ]);
 
   zigCheckFlags = [
     "-Dnix=${lib.getExe nix}"
-  ] ++ (if debug then ["-Doptimize=Debug"] else []);
+  ]
+  ++ (if debug then [ "-Doptimize=Debug" ] else [ ]);
 }

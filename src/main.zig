@@ -10,19 +10,8 @@ const fetch = @import("fetch.zig").fetch;
 const parse = @import("parse.zig").parse;
 const write = @import("codegen.zig").write;
 
-const zig_legacy_version = (std.SemanticVersion{
-    .major = builtin.zig_version.major,
-    .minor = builtin.zig_version.minor,
-    .patch = builtin.zig_version.patch,
-}).order(.{
-    .major = 0,
-    .minor = 14,
-    .patch = 0,
-}) == .lt;
-
-const DebugAllocator = @field(std.heap, if (zig_legacy_version) "GeneralPurposeAllocator" else "DebugAllocator");
-
-var debug_allocator: DebugAllocator(.{}) = if (zig_legacy_version) .{} else .init;
+const DebugAllocator = std.heap.DebugAllocator;
+var debug_allocator: DebugAllocator(.{}) = .init;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;

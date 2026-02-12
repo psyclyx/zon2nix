@@ -13,16 +13,6 @@ const testing = std.testing;
 
 const Dependency = @import("Dependency.zig");
 
-const zig_legacy_version = (std.SemanticVersion{
-    .major = builtin.zig_version.major,
-    .minor = builtin.zig_version.minor,
-    .patch = builtin.zig_version.patch,
-}).order(.{
-    .major = 0,
-    .minor = 15,
-    .patch = 0,
-}) == .lt;
-
 pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: File, base_dir_path: ?[]const u8, visited: *StringHashMap(void)) !void {
     const content = try readFileContent(alloc, io, file);
     defer alloc.free(content);
@@ -92,7 +82,7 @@ fn readFileContent(alloc: Allocator, io: Io, file: File) ![:0]u8 {
 /// Returns the field indices of the dependencies struct, or null if none exists.
 fn findDependenciesFields(alloc: Allocator, ast: Ast) !?[]const Index {
     var root_buf: [2]Index = undefined;
-    const root_init = ast.fullStructInit(&root_buf, @field(ast.nodes.items(.data)[0], if (zig_legacy_version) "lhs" else "node")) orelse {
+    const root_init = ast.fullStructInit(&root_buf, ast.nodes.items(.data)[0].node) orelse {
         return error.ParseError;
     };
 
@@ -199,7 +189,8 @@ fn parseFieldName(alloc: Allocator, ast: Ast, idx: Index) ![]const u8 {
 }
 
 fn parseString(alloc: Allocator, ast: Ast, idx: Index) ![]const u8 {
-    return string_literal.parseAlloc(alloc, ast.tokenSlice(ast.nodes.items(.main_token)[if (zig_legacy_version) idx else @intFromEnum(idx)]));
+    const token = ast.tokenSlice(ast.nodes.items(.main_token)[@intFromEnum(idx)]);
+    return string_literal.parseAlloc(alloc, token);
 }
 
 test parse {

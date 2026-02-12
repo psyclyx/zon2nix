@@ -4,9 +4,11 @@ const Allocator = std.mem.Allocator;
 const StringHashMap = std.StringHashMap;
 const fs = std.fs;
 const Io = std.Io;
+const log = std.log;
+const assert = std.debug.assert;
 
 const Dependency = @import("Dependency.zig");
-const fetch = @import("fetch.zig").fetch;
+const fetch = @import("fetch.zig");
 const parse = @import("parse.zig").parse;
 const write = @import("codegen.zig").write;
 
@@ -66,26 +68,42 @@ fn resolveAllDeps(gpa: Allocator, io: Io, deps: *StringHashMap(Dependency), file
         visited.deinit();
     }
 
-    try parse(gpa, io, deps, file, base_dir_path, &visited);
+    var new_hashes: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer new_hashes.deinit(gpa);
 
-    var found_new_deps = deps.count() > 0;
-    while (found_new_deps) {
-        found_new_deps = try fetchAndParseTransitiveDeps(gpa, io, deps, &visited);
-    }
-}
-
-fn fetchAndParseTransitiveDeps(gpa: Allocator, io: Io, deps: *StringHashMap(Dependency), visited: *StringHashMap(void)) !bool {
-    var store_paths = try fetch(gpa, io, deps);
+    var workers: std.ArrayListUnmanaged(fetch.Worker) = .empty;
     defer {
-        for (store_paths.items) |sp| gpa.free(sp);
-        store_paths.deinit();
+        for (workers.items) |worker| worker.deinit(gpa);
+        workers.deinit(gpa);
     }
 
-    if (store_paths.items.len == 0) return false;
+    // Parse root manifest
+    try parse(gpa, io, deps, file, base_dir_path, &visited, &new_hashes);
 
-    const count_before = deps.count();
-    for (store_paths.items) |store_path| {
-        const zon_path = try fs.path.join(gpa, &.{ store_path, "build.zig.zon" });
+    // Spawn workers for initial deps
+    for (new_hashes.items) |hash| {
+        const dep = deps.get(hash).?;
+        const worker = try fetch.spawnWorker(gpa, io, dep, hash);
+        try workers.append(gpa, worker);
+    }
+    new_hashes.clearRetainingCapacity();
+
+    // Continuous resolve: iterate workers, await each, parse transitive deps, spawn new workers
+    var i: usize = 0;
+    while (i < workers.items.len) : (i += 1) {
+        const worker = workers.items[i];
+        const dep = deps.getPtr(worker.hash).?;
+
+        const prefetch = try fetch.awaitWorkerResult(gpa, io, worker);
+        defer gpa.free(prefetch.storePath);
+
+        assert(prefetch.hash.len != 0);
+        log.debug("hash for \"{s}\" is {s}", .{ dep.url, prefetch.hash });
+
+        dep.nix_hash = prefetch.hash;
+
+        // Parse transitive build.zig.zon if it exists
+        const zon_path = try fs.path.join(gpa, &.{ prefetch.storePath, "build.zig.zon" });
         defer gpa.free(zon_path);
 
         const zon_file = Io.Dir.openFileAbsolute(io, zon_path, .{}) catch |err| switch (err) {
@@ -94,10 +112,16 @@ fn fetchAndParseTransitiveDeps(gpa: Allocator, io: Io, deps: *StringHashMap(Depe
         };
         defer zon_file.close(io);
 
-        try parse(gpa, io, deps, zon_file, store_path, visited);
-    }
+        try parse(gpa, io, deps, zon_file, prefetch.storePath, &visited, &new_hashes);
 
-    return deps.count() > count_before;
+        // Spawn workers for newly discovered deps
+        for (new_hashes.items) |hash| {
+            const new_dep = deps.get(hash).?;
+            const new_worker = try fetch.spawnWorker(gpa, io, new_dep, hash);
+            try workers.append(gpa, new_worker);
+        }
+        new_hashes.clearRetainingCapacity();
+    }
 }
 
 comptime {

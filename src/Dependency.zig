@@ -13,7 +13,6 @@ const Dependency = @This();
 url: []const u8,
 parameters: ?Parameters,
 nix_hash: ?[]const u8,
-done: bool,
 
 /// Additional parameters of the Dependency
 pub const Parameters = union(enum) {
@@ -21,14 +20,14 @@ pub const Parameters = union(enum) {
     ref: []const u8,
 };
 
-/// Parse the Dependeny from the given URL. It is created with `nix_hash == null` and `done == false`. The
+/// Parse the Dependeny from the given URL. It is created with `nix_hash == null`. The
 /// caller owns the instance.
 pub fn fromUrl(alloc: Allocator, io: Io, url: []const u8) !Dependency {
     const parseResult = try DependencyUrlParseResult.parseUrl(alloc, io, url, .{});
     switch (parseResult) {
-        .url => |u| return Dependency{ .url = u, .parameters = null, .nix_hash = null, .done = false },
-        .urlRef => |u| return Dependency{ .url = u.url, .parameters = .{ .ref = u.ref }, .nix_hash = null, .done = false },
-        .urlRev => |u| return Dependency{ .url = u.url, .parameters = .{ .rev = u.rev }, .nix_hash = null, .done = false },
+        .url => |u| return Dependency{ .url = u, .parameters = null, .nix_hash = null },
+        .urlRef => |u| return Dependency{ .url = u.url, .parameters = .{ .ref = u.ref }, .nix_hash = null },
+        .urlRev => |u| return Dependency{ .url = u.url, .parameters = .{ .rev = u.rev }, .nix_hash = null },
     }
 }
 
@@ -51,7 +50,7 @@ pub fn format(self: Dependency, writer: *Writer) Writer.Error!void {
     } else {
         try writer.print("null", .{});
     }
-    try writer.print(", .nix_hash = {?s}, .done = {} }}", .{ self.nix_hash, self.done });
+    try writer.print(", .nix_hash = {?s} }}", .{self.nix_hash});
 }
 
 /// Return the URL to be used with `nix flake prefetch`. The returned string is allocated with `alloc` and owned by the caller,
@@ -99,14 +98,12 @@ test flakePrefetchRef {
             .url = "https://github.com/allyourcodebase/harfbuzz",
             .parameters = .{ .rev = "6bb522d22cee0ce1d1446bd59fa5b0417f25303e" },
             .nix_hash = null,
-            .done = false,
         }, .expected = "git+https://github.com/allyourcodebase/harfbuzz?rev=6bb522d22cee0ce1d1446bd59fa5b0417f25303e" },
         .{
             .dep = Dependency{
                 .url = "https://codeload.github.com/harfbuzz/harfbuzz/tar.gz/refs/tags/8.5.0",
                 .parameters = null,
                 .nix_hash = null,
-                .done = false,
             },
             .expected = "tarball+https://codeload.github.com/harfbuzz/harfbuzz/tar.gz/refs/tags/8.5.0",
         },
@@ -114,13 +111,11 @@ test flakePrefetchRef {
             .url = "https://codeberg.org/7Games/zig-sdl3?ref=v0.1.6",
             .parameters = .{ .rev = "9c1842246c59f03f87ba59b160ca7e3d5e5ce972" },
             .nix_hash = null,
-            .done = false,
         }, .expected = "git+https://codeberg.org/7Games/zig-sdl3?rev=9c1842246c59f03f87ba59b160ca7e3d5e5ce972" },
         .{ .dep = Dependency{
             .url = "https://github.com/libsdl-org/SDL_ttf",
             .parameters = .{ .ref = "release-3.2.2" },
             .nix_hash = null,
-            .done = false,
         }, .expected = "git+https://github.com/libsdl-org/SDL_ttf?ref=refs/tags/release-3.2.2" },
     };
 

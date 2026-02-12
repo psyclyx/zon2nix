@@ -13,7 +13,7 @@ const testing = std.testing;
 
 const Dependency = @import("Dependency.zig");
 
-pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: File, base_dir_path: ?[]const u8, visited: *StringHashMap(void)) !void {
+pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: File, base_dir_path: ?[]const u8, visited: *StringHashMap(void), new_hashes: *std.ArrayListUnmanaged([]const u8)) !void {
     const content = try readFileContent(alloc, io, file);
     defer alloc.free(content);
 
@@ -21,6 +21,7 @@ pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: F
     defer ast.deinit(alloc);
 
     const deps_fields = try findDependenciesFields(alloc, ast) orelse return;
+    defer alloc.free(deps_fields);
 
     var path_deps = std.array_list.Managed([]const u8).init(alloc);
     defer {
@@ -29,7 +30,7 @@ pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: F
     }
 
     for (deps_fields) |dep_idx| {
-        processDependencyEntry(alloc, io, deps, ast, dep_idx, &path_deps) catch |err| switch (err) {
+        processDependencyEntry(alloc, io, deps, ast, dep_idx, &path_deps, new_hashes) catch |err| switch (err) {
             error.ParseError => continue,
             else => return err,
         };
@@ -63,7 +64,7 @@ pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: F
         };
         defer child_file.close(io);
 
-        try parse(alloc, io, deps, child_file, resolved, visited);
+        try parse(alloc, io, deps, child_file, resolved, visited, new_hashes);
     }
 }
 
@@ -86,6 +87,7 @@ fn findDependenciesFields(alloc: Allocator, ast: Ast) !?[]const Index {
         return error.ParseError;
     };
 
+    // root_init.ast.fields may reference root_buf, so iterate while root_buf is alive.
     for (root_init.ast.fields) |field_idx| {
         const name_token = ast.firstToken(field_idx) - 2;
         const raw_name = ast.tokenSlice(name_token);
@@ -100,7 +102,9 @@ fn findDependenciesFields(alloc: Allocator, ast: Ast) !?[]const Index {
             const deps_init = ast.fullStructInit(&deps_buf, field_idx) orelse {
                 return error.ParseError;
             };
-            return deps_init.ast.fields;
+            // deps_init.ast.fields may point into deps_buf (for struct_init_dot_two variants),
+            // so we must copy to heap before deps_buf goes out of scope.
+            return try alloc.dupe(Index, deps_init.ast.fields);
         }
     }
 
@@ -114,7 +118,9 @@ fn processDependencyEntry(
     ast: Ast,
     dep_idx: Index,
     path_deps: *std.array_list.Managed([]const u8),
+    new_hashes: *std.ArrayListUnmanaged([]const u8),
 ) !void {
+    const content = try readFileContent(alloc, io, file);
     var dep_buf: [2]Index = undefined;
     const dep_init = ast.fullStructInit(&dep_buf, dep_idx) orelse return error.ParseError;
 
@@ -141,7 +147,7 @@ fn processDependencyEntry(
     }
 
     if (url != null and hash != null) {
-        try addUrlDep(alloc, io, deps, &hash, url.?);
+        try addUrlDep(alloc, io, deps, &hash, url.?, new_hashes);
     } else if (path_value != null) {
         try path_deps.append(path_value.?);
         path_value = null; // ownership transferred to path_deps
@@ -156,6 +162,7 @@ fn addUrlDep(
     deps: *StringHashMap(Dependency),
     hash: *?[]const u8,
     url: []const u8,
+    new_hashes: *std.ArrayListUnmanaged([]const u8),
 ) !void {
     if (deps.get(hash.*.?)) |existing| {
         try assertUrlConsistent(alloc, io, url, existing, hash.*.?);
@@ -163,11 +170,14 @@ fn addUrlDep(
     }
 
     const dep = try Dependency.fromUrl(alloc, io, url);
-    deps.put(hash.*.?, dep) catch |err| {
+    const hash_key = hash.*.?;
+    deps.put(hash_key, dep) catch |err| {
         dep.deinit(alloc);
         return err;
     };
     hash.* = null; // ownership transferred to map
+    // Borrow the key slice from the map — valid for the map's lifetime.
+    try new_hashes.append(alloc, deps.getKeyPtr(hash_key).?.*);
 }
 
 /// In debug builds, verify that a duplicate hash maps to the same URL.
@@ -202,11 +212,15 @@ test parse {
     const alloc = arena.allocator();
 
     var deps = StringHashMap(Dependency).init(alloc);
+    var visited = StringHashMap(void).init(alloc);
+    defer visited.deinit();
+    var new_hashes: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer new_hashes.deinit(alloc);
     const basic = try Io.Dir.cwd().openFile(io, "fixtures/unittest/basic.zon", .{});
     defer basic.close(io);
-    try parse(alloc, io, &deps, basic);
+    try parse(alloc, io, &deps, basic, "fixtures/unittest", &visited, &new_hashes);
 
-    try testing.expectEqual(deps.count(), 6);
+    try testing.expectEqual(6, deps.count());
     try testing.expectEqualStrings(deps.get("122048992ca58a78318b6eba4f65c692564be5af3b30fbef50cd4abeda981b2e7fa5").?.url, "https://codeload.github.com/ziglibs/known-folders/tar.gz/fa75e1bc672952efa0cf06160bbd942b47f6d59b");
     try testing.expectEqualStrings(deps.get("122089a8247a693cad53beb161bde6c30f71376cd4298798d45b32740c3581405864").?.url, "https://codeload.github.com/ziglibs/diffz/tar.gz/90353d401c59e2ca5ed0abe5444c29ad3d7489aa");
     try testing.expectEqualStrings(deps.get("1220363c7e27b2d3f39de6ff6e90f9537a0634199860fea237a55ddb1e1717f5d6a5").?.url, "https://codeload.github.com/gist/8372900fcc09e38d7b0b6bbaddad3904/tar.gz/6c3321e0969ff2463f8335da5601986cf2108690");
@@ -230,12 +244,16 @@ test "parse path dependencies" {
     const alloc = arena.allocator();
 
     var deps = StringHashMap(Dependency).init(alloc);
+    var visited = StringHashMap(void).init(alloc);
+    defer visited.deinit();
+    var new_hashes: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer new_hashes.deinit(alloc);
     const path_zon = try Io.Dir.cwd().openFile(io, "fixtures/unittest/path.zon", .{});
     defer path_zon.close(io);
-    try parse(alloc, io, &deps, path_zon);
+    try parse(alloc, io, &deps, path_zon, "fixtures/unittest", &visited, &new_hashes);
 
     // Should have 2 URL deps: known_folders (from path.zon) and diffz (from path_child and leaf, deduplicated)
-    try testing.expectEqual(deps.count(), 2);
+    try testing.expectEqual(2, deps.count());
     try testing.expectEqualStrings(deps.get("122048992ca58a78318b6eba4f65c692564be5af3b30fbef50cd4abeda981b2e7fa5").?.url, "https://codeload.github.com/ziglibs/known-folders/tar.gz/fa75e1bc672952efa0cf06160bbd942b47f6d59b");
     try testing.expectEqualStrings(deps.get("122089a8247a693cad53beb161bde6c30f71376cd4298798d45b32740c3581405864").?.url, "https://codeload.github.com/ziglibs/diffz/tar.gz/90353d401c59e2ca5ed0abe5444c29ad3d7489aa");
 }

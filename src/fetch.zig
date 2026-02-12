@@ -11,12 +11,12 @@ const nix = @import("options").nix;
 
 const Dependency = @import("Dependency.zig");
 
-const Prefetch = struct {
+pub const Prefetch = struct {
     hash: []const u8,
     storePath: []const u8,
 };
 
-const Worker = struct {
+pub const Worker = struct {
     child: ChildProcess,
     hash: []const u8,
     flakePrefetchRef: []const u8,
@@ -33,60 +33,19 @@ const Worker = struct {
     }
 };
 
-/// Fetches all deps that haven't been fetched yet (where !dep.done).
-/// Returns the nix store paths of the fetched dependencies. The caller
-/// owns the returned list and each store path string within it.
-pub fn fetch(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency)) !std.array_list.Managed([]const u8) {
-    var workers = try std.array_list.Managed(Worker).initCapacity(alloc, deps.count());
-    defer workers.deinit();
+/// Spawns a single `nix flake prefetch` child process for the given dependency
+/// and returns a Worker. The caller must eventually call `awaitWorkerResult`
+/// and `Worker.deinit`.
+pub fn spawnWorker(alloc: Allocator, io: Io, dep: Dependency, hash: []const u8) !Worker {
+    const ref = try dep.flakePrefetchRef(alloc);
 
-    try spawnPrefetchWorkers(alloc, io, deps, &workers);
-
-    var store_paths = std.array_list.Managed([]const u8).init(alloc);
-    errdefer {
-        for (store_paths.items) |sp| alloc.free(sp);
-        store_paths.deinit();
-    }
-
-    for (workers.items) |worker| {
-        const dep = deps.getPtr(worker.hash).?;
-
-        defer worker.deinit(alloc);
-
-        const prefetch = try awaitWorkerResult(alloc, io, worker);
-        defer alloc.free(prefetch.hash);
-
-        assert(prefetch.hash.len != 0);
-        log.debug("hash for \"{s}\" is {s}", .{ dep.url, prefetch.hash });
-
-        dep.nix_hash = try alloc.dupe(u8, prefetch.hash);
-        dep.done = true;
-
-        try store_paths.append(prefetch.storePath);
-    }
-
-    return store_paths;
+    log.debug("running \"nix flake prefetch --json --extra-experimental-features 'flakes nix-command' {s}\"", .{ref});
+    const argv = &[_][]const u8{ nix, "flake", "prefetch", "--json", "--extra-experimental-features", "flakes nix-command", ref };
+    const child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    return Worker.init(alloc, child, hash, ref);
 }
 
-fn spawnPrefetchWorkers(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), workers: *std.array_list.Managed(Worker)) !void {
-    var iter = deps.iterator();
-    while (iter.next()) |entry| {
-        const dep = entry.value_ptr;
-        if (dep.done) {
-            continue;
-        }
-
-        const ref = try dep.flakePrefetchRef(alloc);
-
-        log.debug("running \"nix flake prefetch --json --extra-experimental-features 'flakes nix-command' {s}\"", .{ref});
-        const argv = &[_][]const u8{ nix, "flake", "prefetch", "--json", "--extra-experimental-features", "flakes nix-command", ref };
-        const child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
-        const worker = try Worker.init(alloc, child, entry.key_ptr.*, ref);
-        try workers.append(worker);
-    }
-}
-
-fn awaitWorkerResult(alloc: Allocator, io: Io, worker: Worker) !Prefetch {
+pub fn awaitWorkerResult(alloc: Allocator, io: Io, worker: Worker) !Prefetch {
     var child = worker.child;
 
     var multi_reader: Io.File.MultiReader = undefined;

@@ -4,16 +4,12 @@ const Allocator = std.mem.Allocator;
 const ChildProcess = std.process.Child;
 const StringHashMap = std.StringHashMap;
 const Io = std.Io;
-const mem = std.mem;
-const fmt = std.fmt;
-const fs = std.fs;
 const json = std.json;
 const log = std.log;
 
 const nix = @import("options").nix;
 
 const Dependency = @import("Dependency.zig");
-const parse = @import("parse.zig").parse;
 
 const Prefetch = struct {
     hash: []const u8,
@@ -37,114 +33,120 @@ const Worker = struct {
     }
 };
 
-pub fn fetch(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency)) !void {
+/// Fetches all deps that haven't been fetched yet (where !dep.done).
+/// Returns the nix store paths of the fetched dependencies. The caller
+/// owns the returned list and each store path string within it.
+pub fn fetch(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency)) !std.array_list.Managed([]const u8) {
     var workers = try std.array_list.Managed(Worker).initCapacity(alloc, deps.count());
     defer workers.deinit();
-    var done = false;
 
-    while (!done) {
-        var iter = deps.iterator();
-        while (iter.next()) |entry| {
-            const dep = entry.value_ptr;
-            if (dep.done) {
-                continue;
-            }
+    try spawnPrefetchWorkers(alloc, io, deps, &workers);
 
-            const ref = try dep.flakePrefetchRef(alloc);
-
-            log.debug("running \"nix flake prefetch --json --extra-experimental-features 'flakes nix-command' {s}\"", .{ref});
-            const argv = &[_][]const u8{ nix, "flake", "prefetch", "--json", "--extra-experimental-features", "flakes nix-command", ref };
-            const child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
-            const worker = try Worker.init(alloc, child, entry.key_ptr.*, ref);
-            try workers.append(worker);
-        }
-
-        const len_before = deps.count();
-        done = true;
-
-        for (workers.items) |worker| {
-            var child = worker.child;
-            var dep = deps.getPtr(worker.hash).?;
-
-            defer worker.deinit(alloc);
-
-            var multi_reader: Io.File.MultiReader = undefined;
-            var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
-            multi_reader.init(alloc, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-            defer multi_reader.deinit();
-
-            while (multi_reader.fill(1024, .none)) |_| {} else |err| switch (err) {
-                error.EndOfStream => {},
-                else => |e| return e,
-            }
-
-            try multi_reader.checkAnyError();
-
-            switch (try child.wait(io)) {
-                .exited => |code| if (code != 0) {
-                    const stderr_slice = try multi_reader.toOwnedSlice(1);
-                    defer alloc.free(stderr_slice);
-                    log.err("prefetch for {s} exited with code {}\nstderr:\n{s}", .{
-                        worker.flakePrefetchRef,
-                        code,
-                        stderr_slice,
-                    });
-                    return error.NixError;
-                },
-                .signal => |signal| {
-                    const stderr_slice = try multi_reader.toOwnedSlice(1);
-                    defer alloc.free(stderr_slice);
-                    log.err("prefetch for {s} terminated with signal {}\nstderr:\n{s}", .{
-                        worker.flakePrefetchRef,
-                        signal,
-                        stderr_slice,
-                    });
-                    return error.NixError;
-                },
-                .stopped, .unknown => {
-                    const stderr_slice = try multi_reader.toOwnedSlice(1);
-                    defer alloc.free(stderr_slice);
-                    log.err("prefetch for {s} finished unsucessfully\nstderr:\n{s}", .{
-                        worker.flakePrefetchRef,
-                        stderr_slice,
-                    });
-                    return error.NixError;
-                },
-            }
-
-            const stdout_slice = try multi_reader.toOwnedSlice(0);
-            defer alloc.free(stdout_slice);
-
-            const res = json.parseFromSlice(Prefetch, alloc, stdout_slice, .{
-                .ignore_unknown_fields = true,
-                .allocate = .alloc_always,
-            }) catch |err| {
-                log.err("Error in JSON parsing of this payload:\n{s}\ndep: {f}\n", .{ stdout_slice, dep });
-                return err;
-            };
-            defer res.deinit();
-
-            assert(res.value.hash.len != 0);
-            log.debug("hash for \"{s}\" is {s}", .{ dep.url, res.value.hash });
-
-            dep.nix_hash = try alloc.dupe(u8, res.value.hash);
-            dep.done = true;
-
-            const path = try fmt.allocPrint(alloc, "{s}" ++ fs.path.sep_str ++ "build.zig.zon", .{res.value.storePath});
-            defer alloc.free(path);
-
-            const file = Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-            defer file.close(io);
-
-            try parse(alloc, io, deps, file);
-            if (deps.count() > len_before) {
-                done = false;
-            }
-        }
-
-        workers.clearRetainingCapacity();
+    var store_paths = std.array_list.Managed([]const u8).init(alloc);
+    errdefer {
+        for (store_paths.items) |sp| alloc.free(sp);
+        store_paths.deinit();
     }
+
+    for (workers.items) |worker| {
+        const dep = deps.getPtr(worker.hash).?;
+
+        defer worker.deinit(alloc);
+
+        const prefetch = try awaitWorkerResult(alloc, io, worker);
+        defer alloc.free(prefetch.hash);
+
+        assert(prefetch.hash.len != 0);
+        log.debug("hash for \"{s}\" is {s}", .{ dep.url, prefetch.hash });
+
+        dep.nix_hash = try alloc.dupe(u8, prefetch.hash);
+        dep.done = true;
+
+        try store_paths.append(prefetch.storePath);
+    }
+
+    return store_paths;
+}
+
+fn spawnPrefetchWorkers(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), workers: *std.array_list.Managed(Worker)) !void {
+    var iter = deps.iterator();
+    while (iter.next()) |entry| {
+        const dep = entry.value_ptr;
+        if (dep.done) {
+            continue;
+        }
+
+        const ref = try dep.flakePrefetchRef(alloc);
+
+        log.debug("running \"nix flake prefetch --json --extra-experimental-features 'flakes nix-command' {s}\"", .{ref});
+        const argv = &[_][]const u8{ nix, "flake", "prefetch", "--json", "--extra-experimental-features", "flakes nix-command", ref };
+        const child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+        const worker = try Worker.init(alloc, child, entry.key_ptr.*, ref);
+        try workers.append(worker);
+    }
+}
+
+fn awaitWorkerResult(alloc: Allocator, io: Io, worker: Worker) !Prefetch {
+    var child = worker.child;
+
+    var multi_reader: Io.File.MultiReader = undefined;
+    var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    multi_reader.init(alloc, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    while (multi_reader.fill(1024, .none)) |_| {} else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+
+    try multi_reader.checkAnyError();
+
+    switch (try child.wait(io)) {
+        .exited => |code| if (code != 0) {
+            const stderr_slice = try multi_reader.toOwnedSlice(1);
+            defer alloc.free(stderr_slice);
+            log.err("prefetch for {s} exited with code {}\nstderr:\n{s}", .{
+                worker.flakePrefetchRef,
+                code,
+                stderr_slice,
+            });
+            return error.NixError;
+        },
+        .signal => |signal| {
+            const stderr_slice = try multi_reader.toOwnedSlice(1);
+            defer alloc.free(stderr_slice);
+            log.err("prefetch for {s} terminated with signal {}\nstderr:\n{s}", .{
+                worker.flakePrefetchRef,
+                signal,
+                stderr_slice,
+            });
+            return error.NixError;
+        },
+        .stopped, .unknown => {
+            const stderr_slice = try multi_reader.toOwnedSlice(1);
+            defer alloc.free(stderr_slice);
+            log.err("prefetch for {s} finished unsucessfully\nstderr:\n{s}", .{
+                worker.flakePrefetchRef,
+                stderr_slice,
+            });
+            return error.NixError;
+        },
+    }
+
+    const stdout_slice = try multi_reader.toOwnedSlice(0);
+    defer alloc.free(stdout_slice);
+
+    const res = json.parseFromSlice(Prefetch, alloc, stdout_slice, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| {
+        log.err("Error in JSON parsing of this payload:\n{s}\nhash: {s}\n", .{ stdout_slice, worker.hash });
+        return err;
+    };
+    defer res.deinit();
+
+    return Prefetch{
+        .hash = try alloc.dupe(u8, res.value.hash),
+        .storePath = try alloc.dupe(u8, res.value.storePath),
+    };
 }

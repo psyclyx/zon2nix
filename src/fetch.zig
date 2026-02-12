@@ -1,8 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const ChildProcess = std.process.Child;
-const StringHashMap = std.StringHashMap;
 const Io = std.Io;
 const json = std.json;
 const log = std.log;
@@ -16,37 +14,15 @@ pub const Prefetch = struct {
     storePath: []const u8,
 };
 
-pub const Worker = struct {
-    child: ChildProcess,
-    hash: []const u8,
-    flakePrefetchRef: []const u8,
-
-    /// Takes ownership of `child` and duplicates `hash` internally.
-    pub fn init(alloc: std.mem.Allocator, child: ChildProcess, hash: []const u8, ref: []const u8) !Worker {
-        const zigHash = try alloc.dupe(u8, hash);
-        return Worker{ .child = child, .hash = zigHash, .flakePrefetchRef = ref };
-    }
-
-    pub fn deinit(self: Worker, alloc: std.mem.Allocator) void {
-        alloc.free(self.hash);
-        alloc.free(self.flakePrefetchRef);
-    }
-};
-
-/// Spawns a single `nix flake prefetch` child process for the given dependency
-/// and returns a Worker. The caller must eventually call `awaitWorkerResult`
-/// and `Worker.deinit`.
-pub fn spawnWorker(alloc: Allocator, io: Io, dep: Dependency, hash: []const u8) !Worker {
+/// Blocking prefetch: spawns `nix flake prefetch`, reads stdout/stderr,
+/// waits for exit, parses JSON result. Safe to call from a thread pool task.
+pub fn prefetch(alloc: Allocator, io: Io, dep: Dependency, hash: []const u8) !Prefetch {
     const ref = try dep.flakePrefetchRef(alloc);
+    defer alloc.free(ref);
 
     log.debug("running \"nix flake prefetch --json --extra-experimental-features 'flakes nix-command' {s}\"", .{ref});
     const argv = &[_][]const u8{ nix, "flake", "prefetch", "--json", "--extra-experimental-features", "flakes nix-command", ref };
-    const child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
-    return Worker.init(alloc, child, hash, ref);
-}
-
-pub fn awaitWorkerResult(alloc: Allocator, io: Io, worker: Worker) !Prefetch {
-    var child = worker.child;
+    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
 
     var multi_reader: Io.File.MultiReader = undefined;
     var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
@@ -65,7 +41,7 @@ pub fn awaitWorkerResult(alloc: Allocator, io: Io, worker: Worker) !Prefetch {
             const stderr_slice = try multi_reader.toOwnedSlice(1);
             defer alloc.free(stderr_slice);
             log.err("prefetch for {s} exited with code {}\nstderr:\n{s}", .{
-                worker.flakePrefetchRef,
+                ref,
                 code,
                 stderr_slice,
             });
@@ -75,7 +51,7 @@ pub fn awaitWorkerResult(alloc: Allocator, io: Io, worker: Worker) !Prefetch {
             const stderr_slice = try multi_reader.toOwnedSlice(1);
             defer alloc.free(stderr_slice);
             log.err("prefetch for {s} terminated with signal {}\nstderr:\n{s}", .{
-                worker.flakePrefetchRef,
+                ref,
                 signal,
                 stderr_slice,
             });
@@ -85,7 +61,7 @@ pub fn awaitWorkerResult(alloc: Allocator, io: Io, worker: Worker) !Prefetch {
             const stderr_slice = try multi_reader.toOwnedSlice(1);
             defer alloc.free(stderr_slice);
             log.err("prefetch for {s} finished unsucessfully\nstderr:\n{s}", .{
-                worker.flakePrefetchRef,
+                ref,
                 stderr_slice,
             });
             return error.NixError;
@@ -99,7 +75,7 @@ pub fn awaitWorkerResult(alloc: Allocator, io: Io, worker: Worker) !Prefetch {
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch |err| {
-        log.err("Error in JSON parsing of this payload:\n{s}\nhash: {s}\n", .{ stdout_slice, worker.hash });
+        log.err("Error in JSON parsing of this payload:\n{s}\nhash: {s}\n", .{ stdout_slice, hash });
         return err;
     };
     defer res.deinit();

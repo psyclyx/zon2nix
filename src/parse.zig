@@ -30,7 +30,7 @@ pub fn parse(alloc: Allocator, io: Io, deps: *StringHashMap(Dependency), file: F
     }
 
     for (deps_fields) |dep_idx| {
-        processDependencyEntry(alloc, io, deps, ast, dep_idx, &path_deps, new_hashes) catch |err| switch (err) {
+        processDependencyEntry(alloc, deps, ast, dep_idx, &path_deps, new_hashes) catch |err| switch (err) {
             error.ParseError => continue,
             else => return err,
         };
@@ -113,14 +113,12 @@ fn findDependenciesFields(alloc: Allocator, ast: Ast) !?[]const Index {
 
 fn processDependencyEntry(
     alloc: Allocator,
-    io: Io,
     deps: *StringHashMap(Dependency),
     ast: Ast,
     dep_idx: Index,
     path_deps: *std.array_list.Managed([]const u8),
     new_hashes: *std.ArrayListUnmanaged([]const u8),
 ) !void {
-    const content = try readFileContent(alloc, io, file);
     var dep_buf: [2]Index = undefined;
     const dep_init = ast.fullStructInit(&dep_buf, dep_idx) orelse return error.ParseError;
 
@@ -147,7 +145,7 @@ fn processDependencyEntry(
     }
 
     if (url != null and hash != null) {
-        try addUrlDep(alloc, io, deps, &hash, url.?, new_hashes);
+        try addUrlDep(alloc, deps, &hash, url.?, new_hashes);
     } else if (path_value != null) {
         try path_deps.append(path_value.?);
         path_value = null; // ownership transferred to path_deps
@@ -158,18 +156,14 @@ fn processDependencyEntry(
 
 fn addUrlDep(
     alloc: Allocator,
-    io: Io,
     deps: *StringHashMap(Dependency),
     hash: *?[]const u8,
     url: []const u8,
     new_hashes: *std.ArrayListUnmanaged([]const u8),
 ) !void {
-    if (deps.get(hash.*.?)) |existing| {
-        try assertUrlConsistent(alloc, io, url, existing, hash.*.?);
-        return;
-    }
+    if (deps.contains(hash.*.?)) return;
 
-    const dep = try Dependency.fromUrl(alloc, io, url);
+    const dep = try Dependency.fromUrl(alloc, url);
     const hash_key = hash.*.?;
     deps.put(hash_key, dep) catch |err| {
         dep.deinit(alloc);
@@ -178,19 +172,6 @@ fn addUrlDep(
     hash.* = null; // ownership transferred to map
     // Borrow the key slice from the map — valid for the map's lifetime.
     try new_hashes.append(alloc, deps.getKeyPtr(hash_key).?.*);
-}
-
-/// In debug builds, verify that a duplicate hash maps to the same URL.
-fn assertUrlConsistent(alloc: Allocator, io: Io, url: []const u8, existing: Dependency, hash: []const u8) !void {
-    if (comptime @import("builtin").mode != .Debug) return;
-
-    const resolved = try Dependency.fromUrl(alloc, io, url);
-    defer resolved.deinit(alloc);
-
-    if (!mem.eql(u8, resolved.url, existing.url)) {
-        std.log.err("url mismatch for hash {s}: new '{s}', existing '{s}'", .{ hash, resolved.url, existing.url });
-        return error.ParseError;
-    }
 }
 
 fn parseFieldName(alloc: Allocator, ast: Ast, idx: Index) ![]const u8 {
@@ -221,9 +202,9 @@ test parse {
     try parse(alloc, io, &deps, basic, "fixtures/unittest", &visited, &new_hashes);
 
     try testing.expectEqual(6, deps.count());
-    try testing.expectEqualStrings(deps.get("122048992ca58a78318b6eba4f65c692564be5af3b30fbef50cd4abeda981b2e7fa5").?.url, "https://codeload.github.com/ziglibs/known-folders/tar.gz/fa75e1bc672952efa0cf06160bbd942b47f6d59b");
-    try testing.expectEqualStrings(deps.get("122089a8247a693cad53beb161bde6c30f71376cd4298798d45b32740c3581405864").?.url, "https://codeload.github.com/ziglibs/diffz/tar.gz/90353d401c59e2ca5ed0abe5444c29ad3d7489aa");
-    try testing.expectEqualStrings(deps.get("1220363c7e27b2d3f39de6ff6e90f9537a0634199860fea237a55ddb1e1717f5d6a5").?.url, "https://codeload.github.com/gist/8372900fcc09e38d7b0b6bbaddad3904/tar.gz/6c3321e0969ff2463f8335da5601986cf2108690");
+    try testing.expectEqualStrings(deps.get("122048992ca58a78318b6eba4f65c692564be5af3b30fbef50cd4abeda981b2e7fa5").?.url, "https://github.com/ziglibs/known-folders/archive/fa75e1bc672952efa0cf06160bbd942b47f6d59b.tar.gz");
+    try testing.expectEqualStrings(deps.get("122089a8247a693cad53beb161bde6c30f71376cd4298798d45b32740c3581405864").?.url, "https://github.com/ziglibs/diffz/archive/90353d401c59e2ca5ed0abe5444c29ad3d7489aa.tar.gz");
+    try testing.expectEqualStrings(deps.get("1220363c7e27b2d3f39de6ff6e90f9537a0634199860fea237a55ddb1e1717f5d6a5").?.url, "https://gist.github.com/antlilja/8372900fcc09e38d7b0b6bbaddad3904/archive/6c3321e0969ff2463f8335da5601986cf2108690.tar.gz");
     const ziggy = deps.get("1220115ff095a3c970cc90fce115294ba67d6fbc4927472dc856abc51e2a1a9364d7").?;
     try testing.expectEqualStrings(ziggy.url, "https://github.com/kristoff-it/ziggy");
     try testing.expectEqualStrings(ziggy.parameters.?.rev, "c66f47bc632c66668d61fa06eda112b41d6e5130");
@@ -254,6 +235,6 @@ test "parse path dependencies" {
 
     // Should have 2 URL deps: known_folders (from path.zon) and diffz (from path_child and leaf, deduplicated)
     try testing.expectEqual(2, deps.count());
-    try testing.expectEqualStrings(deps.get("122048992ca58a78318b6eba4f65c692564be5af3b30fbef50cd4abeda981b2e7fa5").?.url, "https://codeload.github.com/ziglibs/known-folders/tar.gz/fa75e1bc672952efa0cf06160bbd942b47f6d59b");
-    try testing.expectEqualStrings(deps.get("122089a8247a693cad53beb161bde6c30f71376cd4298798d45b32740c3581405864").?.url, "https://codeload.github.com/ziglibs/diffz/tar.gz/90353d401c59e2ca5ed0abe5444c29ad3d7489aa");
+    try testing.expectEqualStrings(deps.get("122048992ca58a78318b6eba4f65c692564be5af3b30fbef50cd4abeda981b2e7fa5").?.url, "https://github.com/ziglibs/known-folders/archive/fa75e1bc672952efa0cf06160bbd942b47f6d59b.tar.gz");
+    try testing.expectEqualStrings(deps.get("122089a8247a693cad53beb161bde6c30f71376cd4298798d45b32740c3581405864").?.url, "https://github.com/ziglibs/diffz/archive/90353d401c59e2ca5ed0abe5444c29ad3d7489aa.tar.gz");
 }

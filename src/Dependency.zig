@@ -1,12 +1,9 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
 const mem = std.mem;
 const fmt = std.fmt;
 const testing = std.testing;
-
-const resolveRedirects = @import("http.zig").resolveRedirects;
 
 const Dependency = @This();
 
@@ -22,8 +19,8 @@ pub const Parameters = union(enum) {
 
 /// Parse the Dependeny from the given URL. It is created with `nix_hash == null`. The
 /// caller owns the instance.
-pub fn fromUrl(alloc: Allocator, io: Io, url: []const u8) !Dependency {
-    const parseResult = try DependencyUrlParseResult.parseUrl(alloc, io, url, .{});
+pub fn fromUrl(alloc: Allocator, url: []const u8) !Dependency {
+    const parseResult = try DependencyUrlParseResult.parseUrl(alloc, url);
     switch (parseResult) {
         .url => |u| return Dependency{ .url = u, .parameters = null, .nix_hash = null },
         .urlRef => |u| return Dependency{ .url = u.url, .parameters = .{ .ref = u.ref }, .nix_hash = null },
@@ -139,27 +136,13 @@ const DependencyUrlParseResult = union(enum) {
     /// Represents an URL with a ref
     urlRef: struct { url: []const u8, ref: []const u8 },
 
-    pub const ParseOptions = struct {
-        /// Wether to resolve redirects. Turning this to `false` is usually only useful for tests.
-        resolveUrl: bool = true,
-    };
-
     // Performs the parsing. The caller owns the memory and must free the field inside the returned struct.
-    fn parseUrl(alloc: Allocator, io: Io, dependencyUrl: []const u8, options: ParseOptions) !DependencyUrlParseResult {
+    fn parseUrl(alloc: Allocator, dependencyUrl: []const u8) !DependencyUrlParseResult {
         if (std.mem.startsWith(u8, dependencyUrl, "https://")) {
-            const url = if (options.resolveUrl)
-                try resolveRedirects(alloc, io, dependencyUrl)
-            else
-                try alloc.dupe(u8, dependencyUrl);
-            return .{ .url = url };
+            return .{ .url = try alloc.dupe(u8, dependencyUrl) };
         } else if (std.mem.startsWith(u8, dependencyUrl, "git+https://")) {
             const url_end = std.mem.indexOf(u8, dependencyUrl[0..], "#").?;
-            const raw_url = dependencyUrl[4..url_end];
-
-            const url = if (options.resolveUrl)
-                try resolveRedirects(alloc, io, raw_url)
-            else
-                try alloc.dupe(u8, raw_url);
+            const url = try alloc.dupe(u8, dependencyUrl[4..url_end]);
 
             const fragment_start = url_end + 1; // +1 to skip the '#'
             const fragment = dependencyUrl[fragment_start..];
@@ -182,7 +165,6 @@ const DependencyUrlParseResult = union(enum) {
 
 test "DependencyUrlParseResult.parseUrl" {
     const alloc = testing.allocator;
-    const io = testing.io;
 
     const testCases = .{
         .{
@@ -212,7 +194,7 @@ test "DependencyUrlParseResult.parseUrl" {
     };
 
     inline for (testCases) |testcase| {
-        const result = try DependencyUrlParseResult.parseUrl(alloc, io, testcase.inputUrl, .{ .resolveUrl = false });
+        const result = try DependencyUrlParseResult.parseUrl(alloc, testcase.inputUrl);
         try testing.expect(std.meta.activeTag(testcase.expected) == std.meta.activeTag(result));
         switch (testcase.expected) {
             .url => |u| {

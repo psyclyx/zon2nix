@@ -38,28 +38,36 @@
           inherit (pkgs)
             callPackage
             mkShell
+            stdenv
             zigpkgs
             zig_0_15
             ;
 
-          zig_master = zigpkgs.master.overrideAttrs (
-            f: p: {
-              inherit (zig_0_15) meta;
-              setupHook = "${inputs.nixpkgs}/pkgs/development/compilers/zig/setup-hook.sh";
-            }
-          );
-          zig_0_16 = zigpkgs.master-2026-02-03;
-          zig_0_16_for_overlay = zig_0_16.overrideAttrs (
-            f: p: {
-              passthru.hook = callPackage "${inputs.nixpkgs}/pkgs/development/compilers/zig/hook.nix" {
-                zig = pkgs.lib.recursiveUpdate f.finalPackage {
-                  # Apparantly, `platforms` and `maintainers` are missing from the nightly. We use the ones
-                  # from 0.14, assuming that the values are the same.
-                  meta = { inherit (zig_0_15.meta) platforms maintainers; };
-                };
+          wrapZig =
+            zigNixpkgs: zigOverlay:
+            stdenv.mkDerivation {
+              inherit (zigOverlay) version;
+              pname = zigOverlay.pname + "_meta+setup";
+
+              propagatedBuildInputs = [ zigOverlay ];
+
+              dontUnpack = true;
+              dontBuild = true;
+
+              env = {
+                inherit (zigNixpkgs) zig_default_cpu_flag zig_default_optimize_flag;
               };
-            }
-          );
+
+              inherit (zigNixpkgs) setupHook;
+
+              meta = {
+                inherit (zigNixpkgs.meta) platforms maintainers;
+              };
+            };
+
+          zig_0_16 = zigpkgs.master-2026-02-03;
+          zig_master = wrapZig zig_0_15 zigpkgs.master;
+          zig_0_16_for_overlay = wrapZig zig_0_15 zig_0_16;
         in
         {
           _module.args.pkgs = import inputs.nixpkgs {
